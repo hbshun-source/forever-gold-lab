@@ -38,7 +38,7 @@ import urllib.request, urllib.error, concurrent.futures, time
 U="https://umbralmarket.com/api/forever/v1"
 P="https://api.ahledger.com/v1/pricetable/forever.pvp.alliance.tw"
 def retrieve(url, as_json=True):
-    req=urllib.request.Request(url,headers={"User-Agent":"ForeverGoldLab/0.4.1 (personal crafting analysis)","Accept":"application/json" if as_json else "text/plain"})
+    req=urllib.request.Request(url,headers={"User-Agent":"ForeverGoldLab/0.5.0 (personal crafting analysis)","Accept":"application/json" if as_json else "text/plain"})
     with urllib.request.urlopen(req,timeout=18) as resp:
         data=resp.read(25*1024*1024+1)
         if len(data)>25*1024*1024: raise ValueError("response too large")
@@ -48,32 +48,49 @@ def market_snapshot():
     lines=data.strip().splitlines()
     h=lines[0].split("|")
     if len(h)<4 or h[:2]!=["AHL1","forever/pvp/alliance/tw"]:raise ValueError("market header mismatch")
+    print("FGL snapshot AHL rows",h[3],"received",len(lines)-1,flush=True)
     stamp=int(h[2]); prices={}
     for line in lines[1:]:
         a=line.split(":")
-        if len(a)<4 or not a[0].isdigit() or not a[2].isdigit() or int(a[2])<=0:continue
+        if len(a)<3 or not a[0].isdigit():continue
+        if not a[2].isdigit() or int(a[2])<=0:
+            if a[1].isdigit() and int(a[1])>0:
+                prices[a[0]]={"price":0,"median":int(a[1])}
+            continue
         v={"price":int(a[2])}
         if a[1].isdigit():v["median"]=int(a[1])
-        if a[3].isdigit():v["qty"]=int(a[3])
+        if len(a)>3 and a[3].isdigit():v["qty"]=int(a[3])
         prices[a[0]]=v
-    if not prices:raise ValueError("empty market table")
+    if not prices:raise ValueError("台服聯盟尚無有效掃描，請匯入遊戲行情")
     return {"stamp":stamp,"prices":prices}
 def catalog_snapshot():
     j=retrieve(U+"/recipes")
     if not isinstance(j.get("recipes"),list) or not j["recipes"]:raise ValueError("empty recipe catalog")
     return j
 def meta_snapshot():
-    h=retrieve(U+"/houses?region=eu")
-    s=next((s for s in h.get("sets",[]) if s.get("ruleset")=="pvp" and not s.get("empty")),None)
-    if not s or s.get("set") not in "ABCDE":raise ValueError("no metadata reference house")
-    d=retrieve(U+"/items?region=eu&set="+s["set"]+"&faction=alliance")
-    i={k:n for n,k in enumerate(d["fields"])}
-    for k in ["id","name","q","cls","sub","ilvl"]:
-        if k not in i:raise ValueError("missing item field "+k)
     meta={}
-    for a in d["rows"]:
-        if a[i["id"]] and a[i["ilvl"]]:
-            meta.setdefault(str(a[i["id"]]),{"name":a[i["name"]],"q":a[i["q"]],"cls":a[i["cls"]],"sub":a[i["sub"]],"level":a[i["ilvl"]],"source":"Umbral 物品參考"})
+    for region in ("eu","us"):
+        try:
+            sets=retrieve(U+"/houses?region="+region)["sets"]
+            valid=[s for s in sets if not s.get("empty") and s.get("set") in list("ABCDE")]
+            valid.sort(key=lambda s:s.get("ruleset")!="pvp")
+        except Exception as e:
+            print("Metadata region unavailable",region,str(e))
+            continue
+        for house in valid[:2]:
+            try:
+                d=retrieve(U+"/items?region="+region+"&set="+house["set"]+"&faction=alliance")
+                i={k:n for n,k in enumerate(d["fields"])}
+                for row in d["rows"]:
+                    try:
+                        key=str(int(row[i["id"]]))
+                        if key in meta: continue
+                        q,cls,level=(int(row[i[k]]) for k in ("q","cls","ilvl"))
+                        if cls in (2,4) and level<=0:continue
+                        meta[key]=dict(name=row[i["name"]],q=q,cls=cls,sub=int(row[i["sub"]] or 0),level=level,source="Umbral 物品參考")
+                    except (TypeError,ValueError,IndexError):continue
+            except Exception as e:
+                print("Metadata set unavailable",region,house["set"],str(e))
     if not meta:raise ValueError("empty item catalog")
     return meta
 snap={"built":int(time.time()),"errors":{}}
@@ -91,14 +108,15 @@ def patch(old,new):
     global html
     if old not in html:raise ValueError("missing HTML patch anchor: "+old[:80])
     html=html.replace(old,new,1)
-patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.4.1 · PWA")
+patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.5.0 · PWA")
 patch('<script id="embeddedCatalog"', '<script id="buildSnapshot" type="application/json">'+json.dumps(snap,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c")+'</script><script id="embeddedCatalog"')
 patch('<p id="recStatus"', '<details><summary>外部資料連線診斷</summary><div id="dataDiag" class="notice" role="status"></div></details><p id="recStatus"')
 patch("function save(){", """const buildSnapshot=JSON.parse($('buildSnapshot').textContent||'{}');
 let diag={};function diagnostic(k,msg){diag[k]=msg;$('dataDiag').textContent=Object.entries(diag).map(([a,b])=>a+'：'+b).join(' ｜ ');}
 function mergeBuildSnapshot(){let changed=false;for(let [k,v] of Object.entries(buildSnapshot.errors||{}))diagnostic('建置 '+k,v);if(S.demo)return false;
 if(buildSnapshot.catalog){try{let c=parseCatalog(buildSnapshot.catalog);let before=Object.keys(S.recipes).length;for(let [id,r] of Object.entries(c.recipes))if(!S.recipes[id])S.recipes[id]=r;changed=changed||Object.keys(S.recipes).length!==before;diagnostic('建置配方',Object.keys(c.recipes).length+' 筆備援')}catch(e){diagnostic('建置配方',e.message)}}
-if(buildSnapshot.meta){let before=Object.keys(S.meta).length;for(let [id,m] of Object.entries(buildSnapshot.meta))if(!S.meta[id])S.meta[id]=m;changed=changed||Object.keys(S.meta).length!==before;diagnostic('建置物品',Object.keys(buildSnapshot.meta).length+' 筆備援')}
+function completeMeta(m){return m&&Number.isInteger(m.q)&&Number.isInteger(m.cls)&&(![2,4].includes(m.cls)||good(m.level))}
+if(buildSnapshot.meta){let before=Object.keys(S.meta).length;for(let [id,m] of Object.entries(buildSnapshot.meta))if(!S.meta[id]||(!completeMeta(S.meta[id])&&completeMeta(m)))S.meta[id]=m;changed=changed||Object.keys(S.meta).length!==before;diagnostic('建置物品',Object.keys(buildSnapshot.meta).length+' 筆備援')}
 let p=buildSnapshot.market;if(p){diagnostic('建置台服行情',new Date(p.stamp*1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'}));if(p.stamp>S.stamp&&p.stamp<=Date.now()/1000+600){Object.assign(S,{prices:p.prices,stamp:p.stamp,source:'AHledger · 台灣 PvP 聯盟（建置快照）',demo:false});changed=true}}return changed;}
 mergeBuildSnapshot();
 function save(){""")
@@ -110,4 +128,5 @@ patch("if(!catalogOK)issues.push($('status').textContent);","if(!catalogOK){issu
 patch("程式已啟動。可先點擊「試用示範資料」，或更新台服行情及全專業配方目錄。","程式已啟動。已嘗試載入建置備援資料；按「一鍵找出最賺裝備」更新。若失敗請展開外部資料連線診斷。")
 (out/"index.html").write_text(html,encoding="utf-8")
 swpath=out/"sw.js"
-swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v041"),encoding="utf-8")
+swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v050"),encoding="utf-8")
+
