@@ -52,6 +52,54 @@ def parse_quotes(data,ids,now):
             quotes[id]=v;dates[id]=stamp
         except (ValueError,TypeError,KeyError,OverflowError):continue
     return {"market":"forever.pvp.alliance.tw","source":"AzerothAuctions · 台灣 PvP 聯盟（主機即時更新）","attribution":ATTRIBUTION,"stamp":min(dates.values()) if dates else 0,"checked_at":int(now),"prices":quotes,"coverage":{"requested":len(ids),"quoted":len(quotes),"variant_rows":variants,"expired_rows":expired,"matched_rows":seen}}
+
+# Optional direct Blizzard Game Data access, enabled only by private environment variables.
+import base64, concurrent.futures, email.utils
+def blizzard_quotes(ids):
+    client=os.environ.get("BLIZZARD_CLIENT_ID")
+    secret=os.environ.get("BLIZZARD_CLIENT_SECRET")
+    if not client or not secret:raise ValueError("尚未設定暴雪官方 API 憑證")
+    auth=base64.b64encode((client+":"+secret).encode()).decode()
+    req=urllib.request.Request("https://oauth.battle.net/token",data=b"grant_type=client_credentials",headers={"Authorization":"Basic "+auth,"Content-Type":"application/x-www-form-urlencoded","User-Agent":"ForeverGoldLab/0.6.0"})
+    with urllib.request.urlopen(req,timeout=15) as r:token=json.load(r)["access_token"]
+    base="https://tw.api.blizzard.com/data/wow/ruleset/1/auctions/110"
+    def read(suffix):
+        req=urllib.request.Request(base+suffix+"?namespace=dynamic-forever-tw&locale=zh_TW",headers={"Authorization":"Bearer "+token,"User-Agent":"ForeverGoldLab/0.6.0","Accept":"application/json"})
+        with urllib.request.urlopen(req,timeout=25) as res:
+            raw=res.read(32*1024*1024+1)
+            if len(raw)>32*1024*1024:raise ValueError("Blizzard response too large")
+            d=json.loads(raw)
+            stamp=res.headers.get("Last-Modified")
+        if not stamp:raise ValueError("Blizzard response lacks verified snapshot timestamp")
+        stamp=int(email.utils.parsedate_to_datetime(stamp).timestamp())
+        if not isinstance(d.get("auctions"),list):raise ValueError("Blizzard auctions missing")
+        if stamp>time.time()+600 or time.time()-stamp>7200:raise ValueError("Blizzard snapshot stale")
+        return d["auctions"],stamp
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        a,b=ex.submit(read,""),ex.submit(read,"/commodities")
+        datasets=[a.result(),b.result()]
+    lots={}; seen=set(); skipped=0
+    for entries,stamp in datasets:
+        for row in entries:
+            try:
+                item=row["item"]; id=int(item["id"]); qty=int(row["quantity"])
+                if id not in ids or qty<=0:continue
+                if item.get("bonus_lists") or item.get("modifiers"):skipped+=1;continue
+                auction_id=row["id"]
+                if auction_id in seen:continue
+                p=float(row["unit_price"]) if row.get("unit_price") else float(row.get("buyout") or 0)/qty
+                if not math.isfinite(p) or p<=0:continue
+                seen.add(auction_id);lots.setdefault(id,[]).append((p,qty,stamp))
+            except (KeyError,ValueError,TypeError,ZeroDivisionError):continue
+    prices={}
+    for id,items in lots.items():
+        items.sort(key=lambda x:x[0]); qty=sum(x[1] for x in items); n=0; median=items[0][0]
+        for p,q,_ in items:
+            n+=q
+            if n>=qty/2:median=p;break
+        prices[id]={"price":items[0][0],"median":median,"qty":qty,"stamp":min(x[2] for x in items),"auctions":len(items)}
+    return {"market":"forever.pvp.alliance.tw","source":"Blizzard Battle.net API · TW / house 110（PvP 聯盟推定）","attribution":"Data: Blizzard Battle.net API","stamp":min((x["stamp"] for x in prices.values()),default=0),"checked_at":int(time.time()),"prices":prices,"coverage":{"requested":len(ids),"quoted":len(prices),"variant_rows":skipped,"expired_rows":0,"matched_rows":len(seen)}}
+
 LOCK=threading.Lock()
 LAST_ATTEMPT=0
 CACHED=None
@@ -63,11 +111,15 @@ def get_quotes():
         if now-LAST_ATTEMPT>=300 or LAST_ATTEMPT==0:
             LAST_ATTEMPT=now
             try:
-                req=urllib.request.Request(URL,headers={"User-Agent":"ForeverGoldLab/0.6.0","Accept":"text/csv,text/plain"})
-                with urllib.request.urlopen(req,timeout=18) as res:
-                    raw=res.read(8*1024*1024+1)
-                if len(raw)>8*1024*1024:raise ValueError("CSV too large")
-                CACHED=parse_quotes(raw.decode("utf-8-sig"),recipe_materials(),time.time())
+                ids=recipe_materials()
+                if os.environ.get("BLIZZARD_CLIENT_ID") and os.environ.get("BLIZZARD_CLIENT_SECRET"):
+                    CACHED=blizzard_quotes(ids)
+                else:
+                    req=urllib.request.Request(URL,headers={"User-Agent":"ForeverGoldLab/0.6.0","Accept":"text/csv,text/plain"})
+                    with urllib.request.urlopen(req,timeout=18) as res:
+                        raw=res.read(8*1024*1024+1)
+                    if len(raw)>8*1024*1024:raise ValueError("CSV too large")
+                    CACHED=parse_quotes(raw.decode("utf-8-sig"),ids,time.time())
                 LAST_ERROR=None
                 print("LIVE QUOTES",json.dumps(CACHED["coverage"]), "stamp",CACHED["stamp"],flush=True)
             except Exception as e:
@@ -93,7 +145,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
     def do_GET(self):
         p=urlsplit(self.path).path
-        if p=="/healthz":return self.respond(200,{"ok":True,"version":"0.6.0"})
+        if p=="/healthz":return self.respond(200,{"ok":True,"version":"0.6.1","blizzard_configured":bool(os.environ.get("BLIZZARD_CLIENT_ID") and os.environ.get("BLIZZARD_CLIENT_SECRET"))})
         if p=="/api/craft-quotes":
             try:return self.respond(200,get_quotes())
             except Exception as e:return self.respond(503,{"error":str(e)[:220],"source":ATTRIBUTION})
