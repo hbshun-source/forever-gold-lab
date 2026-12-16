@@ -130,3 +130,40 @@ patch("程式已啟動。可先點擊「試用示範資料」，或更新台服�
 swpath=out/"sw.js"
 swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v050"),encoding="utf-8")
 
+
+# Discover the actual public handbook archive; do not execute any addon Lua.
+import io, zipfile, re
+df={"version":"2.2.63","status":"unavailable","files":[]}
+try:
+    urls=["https://mediafilez.forgecdn.net/files/10302/582/DungeonsForever2.2.63.zip","https://edge.forgecdn.net/files/10302/582/DungeonsForever2.2.63.zip"]
+    errors=[]
+    archive=None
+    for url in urls:
+        try:
+            req=urllib.request.Request(url,headers={"User-Agent":"ForeverGoldLab/0.5.1","Accept":"application/zip"})
+            with urllib.request.urlopen(req,timeout=25) as resp: raw=resp.read(32*1024*1024+1)
+            if len(raw)>32*1024*1024:raise ValueError("archive too large")
+            archive=zipfile.ZipFile(io.BytesIO(raw))
+            df["url"]=url
+            break
+        except Exception as e:errors.append(type(e).__name__+": "+str(e)[:150])
+    if archive is None:raise ValueError(" | ".join(errors))
+    candidates=[i for i in archive.infolist() if i.filename.lower().endswith(".lua") and not i.is_dir() and re.search(r"prof|recipe|vendor|merchant|itemdata|shop|database",i.filename,re.I) and i.file_size<=20*1024*1024]
+    candidates.sort(key=lambda i:(not bool(re.search(r"recipe|vendor|merchant|shop|data",i.filename,re.I)),i.filename))
+    df["files"]=[{"name":i.filename,"bytes":i.file_size} for i in candidates]
+    df["status"]="archive-read"
+    print("DF archive candidate files",json.dumps(df["files"],ensure_ascii=False)[:10000],flush=True)
+    for i in candidates[:24]:
+        raw=archive.read(i)
+        t=raw.decode("utf-8-sig",errors="replace")
+        # Show field names and first record shape for schema review, not whole third-party files.
+        fields={k:len(re.findall(r"\b"+k+r"\s*=",t)) for k in ("itemID","itemId","spellID","spellId","recipeID","product","reagents","materials","vendor","vendors","buyPrice","sellPrice","price","quantity","count","stock","quality","itemLevel")}
+        fields={k:v for k,v in fields.items() if v}
+        pos=re.search(r"\b(?:reagents|materials|buyPrice|vendorPrice|itemID|itemId)\s*=",t)
+        sample=t[max(0,pos.start()-90):pos.start()+230] if pos else t[:240]
+        print("DF schema",i.filename,json.dumps(fields),json.dumps(sample,ensure_ascii=False),flush=True)
+    archive.close()
+except Exception as e:
+    df["error"]=type(e).__name__+": "+str(e)[:400]
+    print("DF archive unavailable",df["error"],flush=True)
+(out/"handbook-status.json").write_text(json.dumps(df,ensure_ascii=False),encoding="utf-8")
