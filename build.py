@@ -93,6 +93,37 @@ def meta_snapshot():
                 print("Metadata set unavailable",region,house["set"],str(e))
     if not meta:raise ValueError("empty item catalog")
     return meta
+# Public CSV fallback, documented at https://azerothauctions.com/developers/csv
+import csv, datetime
+AZ="https://data.azerothauctions.com/forever/tw/pvp-alliance.csv"
+def az_snapshot():
+    rows=csv.DictReader(io.StringIO(retrieve(AZ,False)))
+    prices={}; stamps={}
+    required={"item_id","variant_key","min_buyout","median","quantity","updated_at"}
+    if not required.issubset(rows.fieldnames or []):raise ValueError("CSV fields missing")
+    for r in rows:
+        try:
+            if r["variant_key"].strip():continue
+            id=int(r["item_id"]); price=int(r["min_buyout"]); stamp=int(datetime.datetime.fromisoformat(r["updated_at"].replace("Z","+00:00")).timestamp())
+            if id<=0 or price<=0 or stamp<=0 or stamp>time.time()+600:continue
+            if str(id) in prices and stamps[str(id)]>=stamp:continue
+            v={"price":price}
+            if r["median"]:v["median"]=int(r["median"])
+            if r["quantity"]:v["qty"]=int(r["quantity"])
+            if r.get("sales_per_day"):v["sales"]=float(r["sales_per_day"])
+            prices[str(id)]=v;stamps[str(id)]=stamp
+        except (TypeError,ValueError,KeyError,OverflowError):continue
+    if not prices:raise ValueError("no valid unambiguous TW PvP Alliance CSV prices")
+    newest=max(stamps.values())
+    prices={k:v for k,v in prices.items() if stamps[k]>=newest-3600}
+    return {"stamp":min(stamps[k] for k in prices),"prices":prices,"source":"AzerothAuctions · 台灣 PvP 聯盟"}
+import io
+ahl_snapshot=market_snapshot
+def market_snapshot():
+    try:return az_snapshot()
+    except Exception as e:
+        print("AzerothAuctions CSV FAILED",str(e)[:200],flush=True)
+        return ahl_snapshot()
 snap={"built":int(time.time()),"errors":{}}
 with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
     jobs={k:pool.submit(fn) for k,fn in [("market",market_snapshot),("catalog",catalog_snapshot),("meta",meta_snapshot)]}
@@ -103,12 +134,20 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         except Exception as e:
             snap["errors"][k]=type(e).__name__+": "+str(e)[:200]
             print("FGL snapshot",k,"FAILED",snap["errors"][k],flush=True)
+# Retain only prices required by crafting/disenchant calculations, not a public CSV mirror.
+if "market" in snap:
+    ids={str(i) for i in (10940,10938,10939,10998,10978,11083,11082,11084,11134,11138,11137,11135,11139,11174,11177,11176,11175,11178,16202,16204,16203,14343,14344)}
+    for r in snap.get("catalog",{}).get("recipes",[]):
+        for a in r.get("reagents",[]) or []:
+            if isinstance(a,list) and len(a)>=2:ids.add(str(a[0]))
+    snap["market"]["prices"]={k:v for k,v in snap["market"]["prices"].items() if k in ids}
+    print("FGL relevant market prices",len(snap["market"]["prices"]),flush=True)
 html=(out/"index.html").read_text(encoding="utf-8")
 def patch(old,new):
     global html
     if old not in html:raise ValueError("missing HTML patch anchor: "+old[:80])
     html=html.replace(old,new,1)
-patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.5.0 · PWA")
+patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.5.2 · PWA")
 patch('<script id="embeddedCatalog"', '<script id="buildSnapshot" type="application/json">'+json.dumps(snap,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c")+'</script><script id="embeddedCatalog"')
 patch('<p id="recStatus"', '<details><summary>外部資料連線診斷</summary><div id="dataDiag" class="notice" role="status"></div></details><p id="recStatus"')
 patch("function save(){", """const buildSnapshot=JSON.parse($('buildSnapshot').textContent||'{}');
@@ -117,7 +156,7 @@ function mergeBuildSnapshot(){let changed=false;for(let [k,v] of Object.entries(
 if(buildSnapshot.catalog){try{let c=parseCatalog(buildSnapshot.catalog);let before=Object.keys(S.recipes).length;for(let [id,r] of Object.entries(c.recipes))if(!S.recipes[id])S.recipes[id]=r;changed=changed||Object.keys(S.recipes).length!==before;diagnostic('建置配方',Object.keys(c.recipes).length+' 筆備援')}catch(e){diagnostic('建置配方',e.message)}}
 function completeMeta(m){return m&&Number.isInteger(m.q)&&Number.isInteger(m.cls)&&(![2,4].includes(m.cls)||good(m.level))}
 if(buildSnapshot.meta){let before=Object.keys(S.meta).length;for(let [id,m] of Object.entries(buildSnapshot.meta))if(!S.meta[id]||(!completeMeta(S.meta[id])&&completeMeta(m)))S.meta[id]=m;changed=changed||Object.keys(S.meta).length!==before;diagnostic('建置物品',Object.keys(buildSnapshot.meta).length+' 筆備援')}
-let p=buildSnapshot.market;if(p){diagnostic('建置台服行情',new Date(p.stamp*1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'}));if(p.stamp>S.stamp&&p.stamp<=Date.now()/1000+600){Object.assign(S,{prices:p.prices,stamp:p.stamp,source:'AHledger · 台灣 PvP 聯盟（建置快照）',demo:false});changed=true}}return changed;}
+let p=buildSnapshot.market;if(p){diagnostic('建置台服行情',new Date(p.stamp*1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'}));if(p.stamp>S.stamp&&p.stamp<=Date.now()/1000+600){Object.assign(S,{prices:p.prices,stamp:p.stamp,source:(p.source||'AHledger · 台灣 PvP 聯盟')+'（建置快照）',demo:false});changed=true}}return changed;}
 mergeBuildSnapshot();
 function save(){""")
 patch("async function get(url,asText=false){", "async function get(url,asText=false){")
@@ -126,9 +165,31 @@ patch("let issues=[];try{rec.textContent=", "let issues=[];try{if(S.demo)S=blank
 patch("if(!priceOK)issues.push($('status').textContent);","if(!priceOK){issues.push($('status').textContent);mergeBuildSnapshot();}")
 patch("if(!catalogOK)issues.push($('status').textContent);","if(!catalogOK){issues.push($('status').textContent);mergeBuildSnapshot();}")
 patch("程式已啟動。可先點擊「試用示範資料」，或更新台服行情及全專業配方目錄。","程式已啟動。已嘗試載入建置備援資料；按「一鍵找出最賺裝備」更新。若失敗請展開外部資料連線診斷。")
+# Browser refresh: direct official CSV export, no credentials, no proxy.
+patch('<p id="recStatus"', '<p class="notice" id="liveHealth" role="status">程式正在啟動；若此訊息沒有改變，請用 Safari 重新載入。</p><p id="recStatus"')
+patch('<small>行情：', '<small>行情：<a href="https://azerothauctions.com" target="_blank" rel="noopener">Data: AzerothAuctions</a>（主要台服 CSV） · ')
+patch("function price(id){","function price(id){")
+patch("$('syncPrices').onclick=async()=>{", """function parseAZCSV(t){
+ let rows=[],row=[],field='',quoted=false;
+ for(let i=0;i<t.length;i++){let c=t[i];if(quoted){if(c==='"'&&t[i+1]==='"'){field+='"';i++}else if(c==='"')quoted=false;else field+=c}else if(c==='"'){quoted=true}else if(c===','){row.push(field);field=''}else if(c==='\\n'){row.push(field.replace(/\\r$/,''));rows.push(row);row=[];field=''}else field+=c}
+ if(field||row.length){row.push(field.replace(/\\r$/,''));rows.push(row)}if(quoted)throw Error('CSV 引號不完整');
+ let head=rows.shift()||[];head[0]=(head[0]||'').replace(/^\\uFEFF/,'');let ix=Object.fromEntries(head.map((s,i)=>[s,i]));for(let k of ['item_id','variant_key','min_buyout','median','quantity','updated_at'])if(!(k in ix))throw Error('CSV 缺少 '+k);
+ let quotes={},ts={},now=Date.now()/1000;
+ for(let r of rows){if(r[ix.variant_key]!==''||r.length!==head.length)continue;let id=num(r[ix.item_id]),p=num(r[ix.min_buyout]),stamp=Date.parse(r[ix.updated_at])/1000;if(!Number.isSafeInteger(id)||!good(id)||!good(p)||!good(stamp)||stamp>now+600||(ts[id]||0)>=stamp)continue;let qty=r[ix.quantity]===''?undefined:num(r[ix.quantity]),med=num(r[ix.median]),sales=ix.sales_per_day===undefined||r[ix.sales_per_day]===''?undefined:num(r[ix.sales_per_day]);quotes[id]={price:p,median:good(med)?med:undefined,qty:Number.isFinite(qty)?qty:undefined,sales:Number.isFinite(sales)&&sales>=0?sales:undefined};ts[id]=stamp}
+ let times=Object.values(ts);if(!times.length)throw Error('台服 CSV 無有效價格');let newest=Math.max(...times);for(let id in quotes)if(ts[id]<newest-3600)delete quotes[id];let stamp=Math.min(...Object.keys(quotes).map(id=>ts[id]));return {prices:quotes,stamp,source:'AzerothAuctions · 台灣 PvP 聯盟',demo:false}
+}
+$('syncPrices').onclick=async()=>{""")
+patch("let p=parseAHL(await get('https://api.ahledger.com/v1/pricetable/forever.pvp.alliance.tw',true));","let p;try{p=parseAZCSV(await get('https://data.azerothauctions.com/forever/tw/pvp-alliance.csv',true));if(Date.now()/1000-p.stamp>7200)throw Error('CSV 行情過期');}catch(e){diagnostic('AzerothAuctions',e.message);p=parseAHL(await get('https://api.ahledger.com/v1/pricetable/forever.pvp.alliance.tw',true));}")
+# The one-click path uses the already embedded recipe catalog immediately; manual refresh remains available.
+patch("let catalogOK=await $('syncRecipes').onclick();","let catalogOK=(!S.demo&&Object.keys(S.recipes).length>0&&Object.values(S.meta).some(complete))?true:await $('syncRecipes').onclick();")
+patch("if($('syncPrices').disabled||$('syncRecipes').disabled)return;","if($('syncPrices').disabled||$('syncRecipes').disabled){$('recStatus').textContent='已有資料更新正在進行，請查看下方狀態。';return;}")
+patch("b.textContent='正在整理…';","b.textContent='正在整理…';$('liveHealth').textContent='已收到點擊，開始整理資料。';")
+patch("b.textContent='一鍵找出最賺裝備'}","b.textContent='一鍵找出最賺裝備';$('liveHealth').textContent='整理結束 · '+$('health').textContent}")
+patch("S=j}}catch(e){}", "S={...blank(),...j};for(let k of ['prices','manual','vendors','recipes','meta'])if(!S[k]||typeof S[k]!=='object'||Array.isArray(S[k]))S[k]={}}}catch(e){}")
+patch("render();$('bootNotice').hidden=true;","try{render();$('bootNotice').hidden=true;$('liveHealth').textContent='已啟動 · '+$('health').textContent}catch(e){$('liveHealth').textContent='計算錯誤：'+e.message;$('bootNotice').hidden=false;$('bootNotice').textContent='資料計算失敗：'+e.message;}")
 (out/"index.html").write_text(html,encoding="utf-8")
 swpath=out/"sw.js"
-swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v050"),encoding="utf-8")
+swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v052"),encoding="utf-8")
 
 
 # Discover the actual public handbook archive; do not execute any addon Lua.
