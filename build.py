@@ -147,7 +147,7 @@ def patch(old,new):
     global html
     if old not in html:raise ValueError("missing HTML patch anchor: "+old[:80])
     html=html.replace(old,new,1)
-patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.5.2 · PWA")
+patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.6.0 · LIVE")
 patch('<script id="embeddedCatalog"', '<script id="buildSnapshot" type="application/json">'+json.dumps(snap,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c")+'</script><script id="embeddedCatalog"')
 patch('<p id="recStatus"', '<details><summary>外部資料連線診斷</summary><div id="dataDiag" class="notice" role="status"></div></details><p id="recStatus"')
 patch("function save(){", """const buildSnapshot=JSON.parse($('buildSnapshot').textContent||'{}');
@@ -167,8 +167,19 @@ patch("if(!catalogOK)issues.push($('status').textContent);","if(!catalogOK){issu
 patch("程式已啟動。可先點擊「試用示範資料」，或更新台服行情及全專業配方目錄。","程式已啟動。已嘗試載入建置備援資料；按「一鍵找出最賺裝備」更新。若失敗請展開外部資料連線診斷。")
 # Browser refresh: direct official CSV export, no credentials, no proxy.
 patch('<p id="recStatus"', '<p class="notice" id="liveHealth" role="status">程式正在啟動；若此訊息沒有改變，請用 Safari 重新載入。</p><p id="recStatus"')
-patch('<small>行情：', '<small>行情：<a href="https://azerothauctions.com" target="_blank" rel="noopener">Data: AzerothAuctions</a>（主要台服 CSV） · ')
+patch('<small>行情：', '<small>行情：<a href="https://azerothauctions.com" target="_blank" rel="noopener">Data: AzerothAuctions</a>（主機更新 / 台服 CSV） · ')
 patch("function price(id){","function price(id){")
+patch("$('syncPrices').onclick=async()=>{", """async function liveQuotes(){
+ const url=location.hostname==='forever-gold-lab-live.onrender.com'?'/api/craft-quotes':'https://forever-gold-lab-live.onrender.com/api/craft-quotes';
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),75000);
+ $('liveHealth').textContent='正在向免費行情主機讀取最新價格（主機休眠時需喚醒）';
+ try{const r=await fetch(url,{signal:ctl.signal,cache:'no-store'});const p=await r.json();if(!r.ok)throw Error(p.error||'HTTP '+r.status);if(p.market!=='forever.pvp.alliance.tw'||!p.prices||!Number.isFinite(p.stamp))throw Error('主機資料格式或市場不符');
+ const n=Object.keys(p.prices).length;diagnostic('主機行情',n+' 種／'+p.coverage.requested+' 種相關物品；排除過期 '+p.coverage.expired_rows+' 筆'+(p.warning?'；來源警告 '+p.warning:''));
+ if(!n||p.stamp<=0||Date.now()/1000-p.stamp>7200)throw Error('主機已連線，但來源沒有兩小時內有效價格');
+ return {prices:p.prices,stamp:p.stamp,source:p.source,demo:false};
+ }catch(e){throw Error(e.name==='AbortError'?'行情主機連線逾時':e.message)}finally{clearTimeout(timer)}
+}
+$('syncPrices').onclick=async()=>{""")
 patch("$('syncPrices').onclick=async()=>{", """function parseAZCSV(t){
  let rows=[],row=[],field='',quoted=false;
  for(let i=0;i<t.length;i++){let c=t[i];if(quoted){if(c==='"'&&t[i+1]==='"'){field+='"';i++}else if(c==='"')quoted=false;else field+=c}else if(c==='"'){quoted=true}else if(c===','){row.push(field);field=''}else if(c==='\\n'){row.push(field.replace(/\\r$/,''));rows.push(row);row=[];field=''}else field+=c}
@@ -179,7 +190,7 @@ patch("$('syncPrices').onclick=async()=>{", """function parseAZCSV(t){
  let times=Object.values(ts);if(!times.length)throw Error('台服 CSV 無有效價格');let newest=Math.max(...times);for(let id in quotes)if(ts[id]<newest-3600)delete quotes[id];let stamp=Math.min(...Object.keys(quotes).map(id=>ts[id]));return {prices:quotes,stamp,source:'AzerothAuctions · 台灣 PvP 聯盟',demo:false}
 }
 $('syncPrices').onclick=async()=>{""")
-patch("let p=parseAHL(await get('https://api.ahledger.com/v1/pricetable/forever.pvp.alliance.tw',true));","let p;try{p=parseAZCSV(await get('https://data.azerothauctions.com/forever/tw/pvp-alliance.csv',true));if(Date.now()/1000-p.stamp>7200)throw Error('CSV 行情過期');}catch(e){diagnostic('AzerothAuctions',e.message);p=parseAHL(await get('https://api.ahledger.com/v1/pricetable/forever.pvp.alliance.tw',true));}")
+patch("let p=parseAHL(await get('https://api.ahledger.com/v1/pricetable/forever.pvp.alliance.tw',true));","let p;try{p=await liveQuotes();}catch(e){diagnostic('主機行情',e.message);status('主機行情暫未取得，嘗試公開 CSV 備援…');try{p=parseAZCSV(await get('https://data.azerothauctions.com/forever/tw/pvp-alliance.csv',true));if(Date.now()/1000-p.stamp>7200)throw Error('CSV 行情過期');}catch(e2){diagnostic('AzerothAuctions CSV',e2.message);throw Error('主機：'+e.message+'；CSV：'+e2.message);}}")
 # The one-click path uses the already embedded recipe catalog immediately; manual refresh remains available.
 patch("let catalogOK=await $('syncRecipes').onclick();","let catalogOK=(!S.demo&&Object.keys(S.recipes).length>0&&Object.values(S.meta).some(complete))?true:await $('syncRecipes').onclick();")
 patch("if($('syncPrices').disabled||$('syncRecipes').disabled)return;","if($('syncPrices').disabled||$('syncRecipes').disabled){$('recStatus').textContent='已有資料更新正在進行，請查看下方狀態。';return;}")
@@ -189,7 +200,7 @@ patch("S=j}}catch(e){}", "S={...blank(),...j};for(let k of ['prices','manual','v
 patch("render();$('bootNotice').hidden=true;","try{render();$('bootNotice').hidden=true;$('liveHealth').textContent='已啟動 · '+$('health').textContent}catch(e){$('liveHealth').textContent='計算錯誤：'+e.message;$('bootNotice').hidden=false;$('bootNotice').textContent='資料計算失敗：'+e.message;}")
 (out/"index.html").write_text(html,encoding="utf-8")
 swpath=out/"sw.js"
-swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v052"),encoding="utf-8")
+swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v060"),encoding="utf-8")
 
 
 # Discover the actual public handbook archive; do not execute any addon Lua.
