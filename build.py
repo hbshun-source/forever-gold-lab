@@ -134,6 +134,19 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         except Exception as e:
             snap["errors"][k]=type(e).__name__+": "+str(e)[:200]
             print("FGL snapshot",k,"FAILED",snap["errors"][k],flush=True)
+# Permanent six-profession handbook catalog, no external request required.
+handbook=json.loads(pathlib.Path("handbook_catalog.json").read_text(encoding="utf-8"))
+allowed={"alchemy","blacksmithing","enchanting","engineering","leatherworking","tailoring"}
+merged={}
+for r in snap.get("catalog",{}).get("recipes",[]):
+    if r.get("profession") in allowed:
+        key=r.get("recipe",r.get("spell"))
+        if key is not None:merged[str(key)]=r
+for r in handbook["recipes"]:
+    merged[str(r["recipe"])]=r
+snap["catalog"]={"recipes":list(merged.values())}
+snap["handbook"]={k:handbook[k] for k in ("source","license","sourceFiles","counts","vendors","names","quality","limitedOffersExcluded")}
+print("HANDBOOK",len(handbook["recipes"]),"merged unique spells",len(merged),"verified unlimited vendor items",len(handbook["vendors"]),flush=True)
 # Retain only prices required by crafting/disenchant calculations, not a public CSV mirror.
 if "market" in snap:
     ids={str(i) for i in (10940,10938,10939,10998,10978,11083,11082,11084,11134,11138,11137,11135,11139,11174,11177,11176,11175,11178,16202,16204,16203,14343,14344)}
@@ -147,15 +160,17 @@ def patch(old,new):
     global html
     if old not in html:raise ValueError("missing HTML patch anchor: "+old[:80])
     html=html.replace(old,new,1)
-patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.6.0 · LIVE")
+patch("WEB EDITION / 0.4 · PWA","WEB EDITION / 0.7.0 · CATALOG")
 patch('<script id="embeddedCatalog"', '<script id="buildSnapshot" type="application/json">'+json.dumps(snap,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c")+'</script><script id="embeddedCatalog"')
 patch('<p id="recStatus"', '<details><summary>外部資料連線診斷</summary><div id="dataDiag" class="notice" role="status"></div></details><p id="recStatus"')
 patch("function save(){", """const buildSnapshot=JSON.parse($('buildSnapshot').textContent||'{}');
 let diag={};function diagnostic(k,msg){diag[k]=msg;$('dataDiag').textContent=Object.entries(diag).map(([a,b])=>a+'：'+b).join(' ｜ ');}
 function mergeBuildSnapshot(){let changed=false;for(let [k,v] of Object.entries(buildSnapshot.errors||{}))diagnostic('建置 '+k,v);if(S.demo)return false;
-if(buildSnapshot.catalog){try{let c=parseCatalog(buildSnapshot.catalog);let before=Object.keys(S.recipes).length;for(let [id,r] of Object.entries(c.recipes))if(!S.recipes[id])S.recipes[id]=r;changed=changed||Object.keys(S.recipes).length!==before;diagnostic('建置配方',Object.keys(c.recipes).length+' 筆備援')}catch(e){diagnostic('建置配方',e.message)}}
+if(buildSnapshot.catalog){try{let c=parseCatalog(buildSnapshot.catalog);let before=Object.keys(S.recipes).length;for(let [id,r] of Object.entries(c.recipes))if(!S.recipes[id]||r.source==='DungeonsForever')S.recipes[id]=r;changed=changed||Object.keys(S.recipes).length!==before;diagnostic('建置配方',Object.keys(c.recipes).length+' 筆備援')}catch(e){diagnostic('建置配方',e.message)}}
 function completeMeta(m){return m&&Number.isInteger(m.q)&&Number.isInteger(m.cls)&&(![2,4].includes(m.cls)||good(m.level))}
 if(buildSnapshot.meta){let before=Object.keys(S.meta).length;for(let [id,m] of Object.entries(buildSnapshot.meta))if(!S.meta[id]||(!completeMeta(S.meta[id])&&completeMeta(m)))S.meta[id]=m;changed=changed||Object.keys(S.meta).length!==before;diagnostic('建置物品',Object.keys(buildSnapshot.meta).length+' 筆備援')}
+let hb=buildSnapshot.handbook||{};for(let [id,name] of Object.entries(hb.names||{})){S.meta[id]={...(S.meta[id]||{}),name};if(!Number.isInteger(S.meta[id].q)&&Number.isInteger(hb.quality?.[id]))S.meta[id].q=hb.quality[id];}
+for(let [id,v] of Object.entries(hb.vendors||{}))if(good(v.unit))S.vendors[id]=v.unit;
 let p=buildSnapshot.market;if(p){diagnostic('建置台服行情',new Date(p.stamp*1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'}));if(p.stamp>S.stamp&&p.stamp<=Date.now()/1000+600){Object.assign(S,{prices:p.prices,stamp:p.stamp,source:(p.source||'AHledger · 台灣 PvP 聯盟')+'（建置快照）',demo:false});changed=true}}return changed;}
 mergeBuildSnapshot();
 function save(){""")
@@ -198,44 +213,34 @@ patch("b.textContent='正在整理…';","b.textContent='正在整理…';$('liv
 patch("b.textContent='一鍵找出最賺裝備'}","b.textContent='一鍵找出最賺裝備';$('liveHealth').textContent='整理結束 · '+$('health').textContent}")
 patch("S=j}}catch(e){}", "S={...blank(),...j};for(let k of ['prices','manual','vendors','recipes','meta'])if(!S[k]||typeof S[k]!=='object'||Array.isArray(S[k]))S[k]={}}}catch(e){}")
 patch("render();$('bootNotice').hidden=true;","try{render();$('bootNotice').hidden=true;$('liveHealth').textContent='已啟動 · '+$('health').textContent}catch(e){$('liveHealth').textContent='計算錯誤：'+e.message;$('bootNotice').hidden=false;$('bootNotice').textContent='資料計算失敗：'+e.message;}")
+patch("const profs={164:'鍛造',165:'製皮',171:'鍊金術',185:'烹飪',186:'採礦',197:'裁縫',202:'工程學',333:'附魔',129:'急救',182:'草藥學',356:'釣魚',393:'剝皮',755:'珠寶設計',773:'銘文學'}", "const profs={164:'鍛造',165:'製皮',171:'煉金術',197:'裁縫',202:'工程學',333:'附魔'}")
+patch("!slug[r.profession]||","!profs[slug[r.profession]]||")
+patch("name:r.name,source:'Umbral Market'","name:r.name,source:r.source==='DungeonsForever'?'DungeonsForever':'Umbral Market',skill:r.skill,cooldown:r.cooldown")
+patch("Object.assign(S.recipes,c.recipes);return c;","for(let [id,r] of Object.entries(c.recipes))if(S.recipes[id]?.source!=='DungeonsForever')S.recipes[id]=r;return c;")
+patch("for(const r of Object.values(S.recipes)){","for(const r of Object.values(S.recipes)){if(!profs[r.prof])continue;")
+patch("let p=price(id),vendor=S.vendors[id];if(good(vendor)&&(!p||vendor<=p.price))p={price:vendor,src:'NPC'};","let p=price(id),offer=buildSnapshot.handbook?.vendors?.[id],vendor=S.vendors[id];if(offer&&good(offer.price)&&good(offer.bundle)){let total=n*batch();vendor=Math.ceil(total/offer.bundle)*offer.price/total;}if(good(vendor)&&(!p||vendor<=p.price))p={price:vendor,src:'NPC'};")
+patch("if(!complete(m))return {reason:'meta'};let y=yields","if(!complete(m))return {reason:'meta'};if(r.cooldown>0)return {reason:'not'};let y=yields")
+patch('<section class="section panel"><p id="bootNotice"', '''<section class="section panel" id="libraryPanel"><div class="eyebrow">PERMANENT CATALOG / 永久配方庫</div><h2>六大專業完整配方瀏覽</h2><p id="libCount" class="notice">載入內建配方中…</p><div class="flex controls"><input type="search" id="libQuery" placeholder="搜尋名稱、材料或物品 ID"><select id="libProf"><option value="0">六大專業</option><option value="164">鍛造</option><option value="165">製皮</option><option value="171">煉金術</option><option value="197">裁縫</option><option value="202">工程學</option><option value="333">附魔</option></select><select id="libQuality"><option value="0">全部品質／物品</option><option value="2">綠色</option><option value="3">藍色</option></select></div><p class="muted">配方庫不受行情或分解資格限制。缺價、未知分類、冷卻限制或非裝備都會保留；獲利排行只列可估算的裝備。</p><div id="libRows"></div><div class="flex between"><button id="libPrev">上一頁</button><small id="libPage"></small><button id="libNext">下一頁</button></div><small>配方及商人參考：<a href="https://github.com/ayuanbro/DungeonsForever" target="_blank" rel="noopener">DungeonsForever 無限副本手冊</a>，GPL-3.0。NPC 僅採納已驗證的聯盟／中立無限販售、純金幣且無附加條件的報價；限量商品不當作無限供應。</small></section><section class="section panel"><p id="bootNotice"''')
+patch("function render(){catalogInfo();","function render(){catalogInfo();drawLibrary();")
+patch("function render(){catalogInfo();drawLibrary();", """let libPage=0;
+function drawLibrary(){
+ let hb=buildSnapshot.handbook||{},names=hb.names||{},q=$('libQuery').value.trim().toLowerCase(),p=num($('libProf').value),qual=num($('libQuality').value);
+ let seen=new Set(),all=Object.values(S.recipes).filter(r=>profs[r.prof]&&!S.demo).sort((a,b)=>(b.source==='DungeonsForever')-(a.source==='DungeonsForever'));
+ all=all.filter(r=>{let key=r.prof+':'+r.output+':'+JSON.stringify(r.reagents);if(seen.has(key))return false;seen.add(key);return true});
+ let filtered=all.filter(r=>{let m=S.meta[r.output]||{};return (!p||r.prof===p)&&(!qual||m.q===qual)&&(!q||[m.name,r.name,r.output,r.id,...r.reagents.flatMap(a=>[a[0],label(a[0])])].some(v=>String(v??'').toLowerCase().includes(q)))});
+ let pages=Math.max(1,Math.ceil(filtered.length/20));libPage=Math.max(0,Math.min(libPage,pages-1));
+ $('libCount').textContent='六大專業 '+all.length+' 筆去重配方｜手冊來源 '+all.filter(r=>r.source==='DungeonsForever').length+' 筆｜NPC 無限販售 '+Object.keys(hb.vendors||{}).length+' 種；排除限量報價 '+(hb.limitedOffersExcluded||0)+' 筆';
+ $('libPage').textContent=filtered.length+' 筆 · '+(libPage+1)+' / '+pages;$('libPrev').disabled=libPage===0;$('libNext').disabled=libPage>=pages-1;
+ $('libRows').innerHTML=filtered.slice(libPage*20,libPage*20+20).map(r=>{
+ let m=S.meta[r.output]||{},v=evaluate(r),nm=m.name||r.name||label(r.output),state=r.cooldown>0?'有冷卻限制':!complete(m)?'待物品分類／等級':v.reason==='not'?'非可分解裝備':v.reason?'待行情':fmt(v.profit)+' 預期淨利';
+ return \`<details class="listrow" style="display:block;padding:9px 0"><summary>\${esc(nm)} · #\${r.output} · \${esc(profs[r.prof])} · \${m.q===2?'綠色':m.q===3?'藍色':'其他／未知'} <small>\${esc(state)}</small></summary><div class="muted">技能 \${r.skill??'未知'} · 產量 \${r.count} · 來源 \${esc(r.source)}<br>\${r.reagents.map(([id,n])=>esc(label(id))+' × '+n+(hb.vendors?.[id]?'（NPC '+fmt(hb.vendors[id].price)+'／'+hb.vendors[id].bundle+' 件）':'')).join('<br>')}</div></details>\`
+ }).join('')||'<p class="empty">沒有符合篩選的配方。</p>';
+}
+$('libQuery').oninput=()=>{libPage=0;drawLibrary()};for(let id of ['libProf','libQuality'])$(id).onchange=()=>{libPage=0;drawLibrary()};$('libPrev').onclick=()=>{libPage--;drawLibrary()};$('libNext').onclick=()=>{libPage++;drawLibrary()};
+function render(){catalogInfo();drawLibrary();""")
 (out/"index.html").write_text(html,encoding="utf-8")
 swpath=out/"sw.js"
-swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v060"),encoding="utf-8")
+swpath.write_text(swpath.read_text().replace("fgl-shell-v03","fgl-shell-v070"),encoding="utf-8")
 
 
-# Discover the actual public handbook archive; do not execute any addon Lua.
-import io, zipfile, re
-df={"version":"2.2.63","status":"unavailable","files":[]}
-try:
-    urls=["https://mediafilez.forgecdn.net/files/10302/582/DungeonsForever2.2.63.zip","https://edge.forgecdn.net/files/10302/582/DungeonsForever2.2.63.zip"]
-    errors=[]
-    archive=None
-    for url in urls:
-        try:
-            req=urllib.request.Request(url,headers={"User-Agent":"ForeverGoldLab/0.5.1","Accept":"application/zip"})
-            with urllib.request.urlopen(req,timeout=25) as resp: raw=resp.read(32*1024*1024+1)
-            if len(raw)>32*1024*1024:raise ValueError("archive too large")
-            archive=zipfile.ZipFile(io.BytesIO(raw))
-            df["url"]=url
-            break
-        except Exception as e:errors.append(type(e).__name__+": "+str(e)[:150])
-    if archive is None:raise ValueError(" | ".join(errors))
-    candidates=[i for i in archive.infolist() if i.filename.lower().endswith(".lua") and not i.is_dir() and re.search(r"prof|recipe|vendor|merchant|itemdata|shop|database",i.filename,re.I) and i.file_size<=20*1024*1024]
-    candidates.sort(key=lambda i:(not bool(re.search(r"recipe|vendor|merchant|shop|data",i.filename,re.I)),i.filename))
-    df["files"]=[{"name":i.filename,"bytes":i.file_size} for i in candidates]
-    df["status"]="archive-read"
-    print("DF archive candidate files",json.dumps(df["files"],ensure_ascii=False)[:10000],flush=True)
-    for i in candidates[:24]:
-        raw=archive.read(i)
-        t=raw.decode("utf-8-sig",errors="replace")
-        # Show field names and first record shape for schema review, not whole third-party files.
-        fields={k:len(re.findall(r"\b"+k+r"\s*=",t)) for k in ("itemID","itemId","spellID","spellId","recipeID","product","reagents","materials","vendor","vendors","buyPrice","sellPrice","price","quantity","count","stock","quality","itemLevel")}
-        fields={k:v for k,v in fields.items() if v}
-        pos=re.search(r"\b(?:reagents|materials|buyPrice|vendorPrice|itemID|itemId)\s*=",t)
-        sample=t[max(0,pos.start()-90):pos.start()+230] if pos else t[:240]
-        print("DF schema",i.filename,json.dumps(fields),json.dumps(sample,ensure_ascii=False),flush=True)
-    archive.close()
-except Exception as e:
-    df["error"]=type(e).__name__+": "+str(e)[:400]
-    print("DF archive unavailable",df["error"],flush=True)
-(out/"handbook-status.json").write_text(json.dumps(df,ensure_ascii=False),encoding="utf-8")
+(out/"handbook-status.json").write_text(json.dumps({"status":"embedded","recipes":len(handbook["recipes"]),"vendors":len(handbook["vendors"]),"source":handbook["source"]},ensure_ascii=False),encoding="utf-8")
